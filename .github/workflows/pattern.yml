@@ -147,7 +147,9 @@ jobs:
           exit 1
 
       - name: Close resolved blocked issues
-        if: steps.fetch.outputs.skip != 'true' && steps.resolve.outputs.code == '0'
+        # Also run when everything is already published: a direct metadata
+        # commit can resolve an issue even though downstream steps are skipped.
+        if: steps.fetch.outcome == 'success' && (steps.fetch.outputs.skip == 'true' || steps.resolve.outputs.code == '0')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
