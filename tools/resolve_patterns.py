@@ -106,6 +106,12 @@ GPI_PREFIX = bytes.fromhex(
 # 6980e1cd beta gained a second exact-ref-set twin with a different prologue).
 CUBEC_PREFIX = bytes.fromhex(
     "48 89 5C 24 08 57 48 83 EC 30 48 8B D9 8D 7A 01 0F B6 49 1F")
+# GetPipeClient is an interior helper in a small stringless container. The
+# instruction sequence is stable; member displacements can move between builds.
+PIPE_CLIENT_PATTERN = (
+    "85 D2 74 ?? 44 0F B7 CA 44 3B 49 ?? 73 ?? "
+    "48 8B 41 ?? 45 8B C1 4D 03 C0"
+)
 
 
 # Prologue byte pin per side/hook, applied after candidate selection.
@@ -177,6 +183,11 @@ def p2_runframe(ctx, appid):
     prev = ctx.entries[i - 1]
     if ctx.func_size(prev) > 0x20:
         return None, f"RunFrame prev too big {prev:#x}"
+    primary_entry = getattr(ctx, "primary_entry", None)
+    if primary_entry is not None:
+        # MSVC can split a prologue into contiguous chained-unwind fragments.
+        # The fragment immediately before RunFrameCold is not the function entry.
+        prev = primary_entry(prev)
     return prev, None
 
 
@@ -362,6 +373,18 @@ def p2_appid(ctx):
 
 
 def p2_pipeclient(ctx):
+    scan = getattr(ctx.img, "scan", None)
+    if scan is not None:
+        hits = scan(mp.parse_sig(PIPE_CLIENT_PATTERN))
+        if len(hits) > 1:
+            return None, f"{len(hits)} GetPipeClient pattern hits"
+        if len(hits) == 1:
+            calls = ctx.e8_count_many({hits[0]})[hits[0]]
+            if calls < 5:
+                return None, f"GetPipeClient helper has only {calls} direct calls"
+            return hits[0], None
+    # Legacy layout used by older clients: hot interior block at +0xA0 of a
+    # stringless 0x150-byte pdata function.
     cands = [t for t in ctx.entries
              if not ctx.refs_by_func().get(t) and ctx.func_size(t) == 0x150]
     counts = ctx.e8_count_many({t + 0xA0 for t in cands})
@@ -444,6 +467,43 @@ class Ctx:
     def func_of(self, rva: int) -> int | None:
         i = bisect.bisect_right(self.entries, rva) - 1
         return self.entries[i] if i >= 0 else None
+
+    def _pdata_metadata(self) -> dict[int, tuple[int, int]]:
+        if hasattr(self, "_pdata_meta"):
+            return self._pdata_meta
+        ranges: dict[int, tuple[int, int]] = {}
+        off = self.img.rva2off(self.img.exc_rva)
+        if off is not None:
+            for i in range(self.img.exc_sz // 12):
+                begin, end, unwind = struct.unpack_from(
+                    "<III", self.img.buf, off + i * 12)
+                if begin:
+                    ranges[begin] = (end, unwind)
+        self._pdata_meta = ranges
+        return ranges
+
+    def primary_entry(self, rva: int) -> int:
+        """Resolve a chained-unwind prologue fragment back to its primary entry."""
+        ranges = self._pdata_metadata()
+        while rva in ranges:
+            _end, unwind = ranges[rva]
+            uoff = self.img.rva2off(unwind)
+            if uoff is None or uoff >= len(self.img.buf):
+                break
+            header = self.img.buf[uoff]
+            version = header & 7
+            flags = (header >> 3) & 0x1F
+            if version != 1 or not (flags & 4):  # UNW_FLAG_CHAININFO
+                break
+            pos = bisect.bisect_left(self.entries, rva)
+            if pos == 0:
+                break
+            previous = self.entries[pos - 1]
+            previous_range = ranges.get(previous)
+            if previous_range is None or previous_range[0] != rva:
+                break
+            rva = previous
+        return rva
 
     def xref_map(self) -> dict[int, set[int]]:
         if hasattr(self, "_xrefs"):
@@ -834,7 +894,18 @@ def resolve(ctx: Ctx, side: str):
             emit("CheckAppOwnership", *p2_checkapp(ctx, cm))
         emit("SendCallbackToPipe", *p2_scb(ctx))
         emit("GetPackageInfo", *p2_getpackageinfo(ctx))
-    return found, failed
+    normalized = {}
+    for name, (rva, sig) in found.items():
+        primary = ctx.primary_entry(rva)
+        if primary == rva:
+            normalized[name] = (rva, sig)
+            continue
+        primary_sig = synth_sig(ctx, primary)
+        if primary_sig is None:
+            failed.append((name, f"primary entry {primary:#x} sig not unique within cap"))
+        else:
+            normalized[name] = (primary, primary_sig)
+    return normalized, failed
 
 
 def cmd_survey(args):

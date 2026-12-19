@@ -242,6 +242,20 @@ class TestClientChain(unittest.TestCase):
                     e8={a + 0xA0: 15, b + 0xA0: 0})
         self.assertEqual(rp.p2_pipeclient(ctx), (a + 0xA0, None))
 
+    def test_pipeclient_masked_pattern_beats_changed_container(self):
+        helper = 0x983410
+        ctx = mkctx(entries=[0x983360, 0x9834C0],
+                    sizes={0x983360: 0x160, 0x9834C0: 0xD5},
+                    e8={helper: 16},
+                    img=SimpleNamespace(scan=lambda sig: [helper]))
+        self.assertEqual(rp.p2_pipeclient(ctx), (helper, None))
+
+    def test_pipeclient_ambiguous_pattern_fails(self):
+        ctx = mkctx(img=SimpleNamespace(scan=lambda sig: [0x983410, 0x983510]))
+        v, e = rp.p2_pipeclient(ctx)
+        self.assertIsNone(v)
+        self.assertIn("2 GetPipeClient pattern hits", e)
+
     def test_getoradd(self):
         ctx = mkctx(callees={0x1: {0xA, 0xB}}, sizes={0xA: 0x8, 0xB: 0x40},
                     callers={0xA: range(12), 0xB: range(50)})
@@ -265,6 +279,14 @@ class TestSteamUiPickers(unittest.TestCase):
                     rstrings={0xD002: list(rp.COLDWANT)},
                     callees={0xD002: {0xD003}}, sizes={0xD001: 0x16})
         self.assertEqual(rp.p2_runframe(ctx, 0xD003), (0xD001, None))
+
+    def test_runframe_normalizes_split_prologue(self):
+        ctx = mkctx(entries=[0xD000, 0xD009, 0xD011],
+                    rstrings={0xD011: list(rp.COLDWANT)},
+                    callees={0xD011: {0xD003}},
+                    sizes={0xD000: 0x9, 0xD009: 0x8, 0xD011: 0x1D6})
+        ctx.primary_entry = lambda rva: 0xD000
+        self.assertEqual(rp.p2_runframe(ctx, 0xD003), (0xD000, None))
 
     def test_shouldshow(self):
         F, B, T1, T2, S = 0xE010, 0xE020, 0xE011, 0xE012, 0xE013

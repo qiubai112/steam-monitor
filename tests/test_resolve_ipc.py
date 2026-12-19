@@ -31,10 +31,25 @@ COL_RVA = RDATA + 0x200
 VT_RVA = 0x5000
 WRAP = VT_RVA + 0x1000  # value held in the vtable slot, not its address
 BASE = 0x140000000
+APPEND = 0x18000
+
+
+def wire_seq(rva, value, wide=False):
+    """Emit mov [stack], imm32 + lea args + call append-helper."""
+    if wide:
+        head = b"\xC7\x84\x24\x80\x00\x00\x00" + struct.pack("<I", value)
+        tail = b"\x48\x8D\x94\x24\x80\x00\x00\x00\x48\x8D\x4C\x24\x30"
+    else:
+        head = b"\xC7\x45\x30" + struct.pack("<I", value)
+        tail = b"\x48\x8D\x55\x30\x48\x8D\x4D\xC0"
+    call_rva = rva + len(head) + len(tail)
+    call = b"\xE8" + struct.pack("<i", APPEND - (call_rva + 5))
+    return head + tail + call
 
 
 def mkimg(entries=(), with_td=True, with_col=True, col_sig=1,
-          vt_slot_val=None, wrapper_hash=True):
+          vt_slot_val=None, wrapper_hash=True, first="D6FC3200",
+          second="D7058CA5"):
     img = FlatImg()
     if with_td:
         img.put(TD_RVA, b"\x00" * 16 + TD + b"\x00")
@@ -44,8 +59,9 @@ def mkimg(entries=(), with_td=True, with_col=True, col_sig=1,
     slotval = WRAP if vt_slot_val is None else vt_slot_val
     img.put(VT_RVA + 10 * 8, struct.pack("<Q", BASE + slotval))
     if wrapper_hash:
-        img.put(WRAP + 0x63, bytes.fromhex("D6FC3200")[::-1])
-        img.put(WRAP + 0x70, bytes.fromhex("D7058CA5")[::-1])
+        # Second write is past a split-prologue boundary at WRAP+0x68.
+        img.put(WRAP + 0x20, wire_seq(WRAP + 0x20, int(first, 16)))
+        img.put(WRAP + 0x80, wire_seq(WRAP + 0x80, int(second, 16), wide=True))
     ctx_entries = list(entries) or [WRAP]
     return img, ctx_entries
 
@@ -94,33 +110,84 @@ class TestLocateVtable(unittest.TestCase):
         self.assertIn("2 vtable", e)
 
 
-class TestCheckWrapper(unittest.TestCase):
+class TestWireConstants(unittest.TestCase):
     def test_ok(self):
         img, entries = mkimg()
-        self.assertTrue(ri.check_wrapper(img, WRAP, "D6FC3200", set(entries)))
+        values, err = ri.extract_wire_constants(img, WRAP, WRAP + 0x100)
+        self.assertIsNone(err)
+        self.assertEqual(values, ("D6FC3200", "D7058CA5"))
 
-    def test_not_in_pdata(self):
-        img, _ = mkimg()
-        self.assertFalse(ri.check_wrapper(img, WRAP, "D6FC3200", {0x1234}))
-
-    def test_hash_missing(self):
+    def test_missing_pair_fails(self):
         img, entries = mkimg(wrapper_hash=False)
-        self.assertFalse(ri.check_wrapper(img, WRAP, "D6FC3200", set(entries)))
+        values, err = ri.extract_wire_constants(img, WRAP, WRAP + 0x100)
+        self.assertIsNone(values)
+        self.assertIn("0 append-helper constant pairs", err)
 
-    def test_fencepost_and_next_function_boundary(self):
+    def test_next_function_boundary_hides_second_write(self):
         img, entries = mkimg()
-        self.assertTrue(ri.check_wrapper(img, WRAP, "D6FC3200", set(entries), "D7058CA5"))
-        self.assertFalse(ri.check_wrapper(img, WRAP, "D6FC3200", set(entries), "BAD0F00D"))
-        self.assertFalse(ri.check_wrapper(img, WRAP, "D6FC3200", {WRAP, WRAP + 0x68}, "D7058CA5"))
+        values, err = ri.extract_wire_constants(img, WRAP, WRAP + 0x68)
+        self.assertIsNone(values)
+        self.assertIn("0 append-helper constant pairs", err)
+
+    def test_extended_fragment_covers_second_write(self):
+        img, entries = mkimg(entries=[WRAP, WRAP + 0x68])
+        extents = ri.pdata_extents(img, entries)
+        self.assertEqual(extents, {})
+        values, err = ri.extract_wire_constants(img, WRAP, WRAP + 0x100)
+        self.assertIsNone(err)
+        self.assertEqual(values, ("D6FC3200", "D7058CA5"))
+
+    def test_rerolled_constants_are_extracted(self):
+        img, _ = mkimg(wrapper_hash=False)
+        img.put(WRAP + 0x20, wire_seq(WRAP + 0x20, 0x09607EC0))
+        img.put(WRAP + 0x80, wire_seq(WRAP + 0x80, 0x0AFF7152, wide=True))
+        values, err = ri.extract_wire_constants(img, WRAP, WRAP + 0x100)
+        self.assertIsNone(err)
+        self.assertEqual(values, ("09607EC0", "0AFF7152"))
 
     def test_stable_profile_is_sha_specific(self):
         self.assertIs(ri.profiles_for_sha(ri.STABLE_1792618285_SHA), ri.STABLE_1792618285)
         self.assertIs(ri.profiles_for_sha("other"), ri.IPC_IFACES)
 
 
+class TestPdataExtents(unittest.TestCase):
+    def test_contiguous_chained_fragments_are_merged(self):
+        class RvaImage:
+            def __init__(self):
+                self.buf = bytearray(0x5000)
+
+            def rva2off(self, rva):
+                return rva
+
+        img = RvaImage()
+        struct.pack_into("<I", img.buf, 0x3C, 0x80)
+        img.buf[0x80:0x84] = b"PE\x00\x00"
+        struct.pack_into("<II", img.buf, 0x80 + 24 + 112 + 24, 0x2000, 5 * 12)
+        ranges = [
+            (0x6000, 0x6068, 0x2100),
+            (0x6068, 0x60FC, 0x2110),
+            (0x60FC, 0x61C0, 0x2120),
+            (0x61C0, 0x6280, 0x2130),
+            (0x6300, 0x6380, 0x2140),
+        ]
+        for i, (begin, end, unwind) in enumerate(ranges):
+            struct.pack_into("<III", img.buf, 0x2000 + i * 12, begin, end, unwind)
+        img.buf[0x2100] = 1
+        img.buf[0x2110] = 0x21  # version 1, UNW_FLAG_CHAININFO
+        img.buf[0x2120] = 0x21
+        img.buf[0x2130] = 1
+        img.buf[0x2140] = 0x21  # chain flag, but gap from previous range
+
+        entries = [r[0] for r in ranges]
+        extents = ri.pdata_extents(img, entries)
+        self.assertEqual(extents[0x6000], 0x61C0)
+        self.assertEqual(extents[0x61C0], 0x6280)
+        self.assertEqual(extents[0x6300], 0x6380)
+
+
 class TestResolveIface(unittest.TestCase):
     SPEC = {"id": 1, "td": TD,
-            "methods": [("GetSteamID", 10, "D6FC3200", "D7058CA5", 0)]}
+            "methods": [("GetSteamID", 10, 0)]}
 
     def test_happy_path(self):
         img, entries = mkimg()
@@ -128,7 +195,8 @@ class TestResolveIface(unittest.TestCase):
             self.SPEC, img, SPANS, BASE, set(entries))
         self.assertIsNone(err)
         self.assertEqual(vt, VT_RVA)
-        self.assertEqual(methods, {"GetSteamID": WRAP})
+        self.assertEqual(methods["GetSteamID"],
+                         (WRAP, "D6FC3200", "D7058CA5"))
 
     def test_bad_slot_fails(self):
         img, entries = mkimg()
@@ -136,15 +204,34 @@ class TestResolveIface(unittest.TestCase):
         vt, methods, err = ri.resolve_iface(
             self.SPEC, img, SPANS, BASE, set(entries))
         self.assertIsNone(vt)
-        self.assertIn("fails hash check", err)
+        self.assertIn("not a pdata entry", err)
+
+    def test_split_wrapper_uses_extent_and_extracts_values(self):
+        img, entries = mkimg(first="09607EC0", second="0AFF7152")
+        vt, methods, err = ri.resolve_iface(
+            self.SPEC, img, SPANS, BASE, {WRAP, WRAP + 0x68},
+            {WRAP: WRAP + 0x100})
+        self.assertIsNone(err)
+        self.assertEqual(vt, VT_RVA)
+        self.assertEqual(methods["GetSteamID"],
+                         (WRAP, "09607EC0", "0AFF7152"))
+
+    def test_missing_constants_fails(self):
+        img, entries = mkimg(wrapper_hash=False)
+        vt, methods, err = ri.resolve_iface(
+            self.SPEC, img, SPANS, BASE, set(entries),
+            {WRAP: WRAP + 0x100})
+        self.assertIsNone(vt)
+        self.assertIn("append-helper constant pairs", err)
 
 
 class TestRenderToml(unittest.TestCase):
     def test_schema_matches_upstream(self):
         spec = {"id": 1, "td": TD,
-                "methods": [("GetSteamID", 10, "D6FC3200", "D7058CA5", 0)]}
+                "methods": [("GetSteamID", 10, 0)]}
         text = ri.render_toml([("IClientUser", spec, 0x1324AF0,
-                                {"GetSteamID": 0x79F3C0})])
+                                {"GetSteamID":
+                                 (0x79F3C0, "D6FC3200", "D7058CA5")})])
         self.assertEqual(text, """\
 # MACHINE-GENERATED by tools/resolve_ipc.py - do not hand-edit
 [IClientUser]

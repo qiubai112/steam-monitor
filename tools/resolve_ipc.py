@@ -5,18 +5,19 @@ per-interface [Name] (interface_id, vtable_rva) plus per-method
 [Name.Method] (method_index, funcHash, wrapper_rva, fencepost, argc).
 
 funcHash / fencepost values are wire constants the wrapper writes into the
-outgoing IPC buffer (4-byte appends). They are NOT build-stable: the
-1792192922 beta re-rolled five of six methods. Re-derive on failure:
-disassemble the slot's wrapper, find each `mov dword ptr [..], imm32`
-followed by the 4-byte append helper call; first immediate = funcHash,
-second = fencepost. Only the two RVAs resolve per build. Resolution chain
-per interface, all asserted unique (FAIL loudly):
+outgoing IPC buffer (4-byte appends). They are NOT build-stable and Steam
+re-rolls them between builds. They are recovered from each wrapper on every
+run: find the two `mov dword ptr [..], imm32` writes followed by calls to the
+same append helper; first immediate = funcHash, second = fencepost. Resolution
+chain per interface, all asserted unique (FAIL loudly):
 
   RTTI TypeDescriptor name (pinned, e.g. .?AVIClientUserMap@@)
     -> Complete Object Locator (sig == 1, pTD == TD)
       -> vtable: the address X whose qword at X-8 == COL VA
-        -> wrapper: qword at X + method_index * 8, must be a pdata entry
-           whose first HASH_WINDOW bytes contain the method's funcHash.
+        -> wrapper: qword at X + method_index * 8, must be a pdata entry.
+           Its logical extent includes contiguous chained-unwind prologue
+           fragments; within HASH_WINDOW, the two outgoing-buffer constants
+           are recovered from the append calls.
 
 Usage:
     python3 tools/resolve_ipc.py resolve --dll <dll>
@@ -40,47 +41,46 @@ spec.loader.exec_module(rp)
 
 HASH_WINDOW = 0x400
 
-# iface -> interface_id, RTTI TypeDescriptor name, and wire-stable methods:
-# (method, method_index, funcHash, fencepost, argc).
+# iface -> interface_id, RTTI TypeDescriptor name, and method layout:
+# (method, method_index, argc). Wire constants are recovered per binary.
 IPC_IFACES = {
     "IClientUser": {
         "id": 1,
         "td": b".?AVIClientUserMap@@",
         "methods": [
-            ("GetSteamID", 10, "D6FC3200", "D7058CA5", 0),
-            ("GetAppOwnershipTicketExtendedData", 105, "5578709F",
-             "55D3418F", 2),
-            ("RequestEncryptedAppTicket", 120, "BBB80477", "BC2703B9", 2),
-            ("GetEncryptedAppTicket", 121, "25D6BB1C", "2646F563", 1),
+            ("GetSteamID", 10, 0),
+            ("GetAppOwnershipTicketExtendedData", 105, 2),
+            ("RequestEncryptedAppTicket", 120, 2),
+            ("GetEncryptedAppTicket", 121, 1),
         ],
     },
     "IClientUtils": {
         "id": 4,
         "td": b".?AVIClientUtilsMap@@",
         "methods": [
-            ("GetAppID", 19, "09607EC2", "0AFEF352", 0),
-            ("GetAPICallResult", 24, "2D3D3979", "2EDFDD1A", 3),
+            ("GetAppID", 19, 0),
+            ("GetAPICallResult", 24, 3),
         ],
     },
 }
 
 # The stable 1792618285 build predates the beta profile above: its IClientUser
-# vtable has one fewer entry and its IPC wire constants differ. Pin this profile
-# to the exact binary hash; unknown builds must still pass the default checks.
+# vtable has one fewer entry, so the method indices differ. Pin layout to the
+# exact binary hash; wire constants are still extracted from the binary.
 STABLE_1792618285_SHA = "253e0a11a4415b38c78a42f7bdd6ecc426455f06c1ba6453a48090df3142dbbc"
 STABLE_1792618285 = {
     "IClientUser": {
         "id": 1, "td": b".?AVIClientUserMap@@", "methods": [
-            ("GetSteamID", 10, "D6FC3200", "D7058CA5", 0),
-            ("GetAppOwnershipTicketExtendedData", 104, "5578709E", "55D3028D", 2),
-            ("RequestEncryptedAppTicket", 119, "BBB80476", "BC26C4B7", 2),
-            ("GetEncryptedAppTicket", 120, "25D6BB1D", "2646B663", 1),
+            ("GetSteamID", 10, 0),
+            ("GetAppOwnershipTicketExtendedData", 104, 2),
+            ("RequestEncryptedAppTicket", 119, 2),
+            ("GetEncryptedAppTicket", 120, 1),
         ],
     },
     "IClientUtils": {
         "id": 4, "td": b".?AVIClientUtilsMap@@", "methods": [
-            ("GetAppID", 19, "09607EC4", "0AFE7552", 0),
-            ("GetAPICallResult", 24, "2D3D3947", "2EDF5EE6", 3),
+            ("GetAppID", 19, 0),
+            ("GetAPICallResult", 24, 3),
         ],
     },
 }
@@ -180,19 +180,100 @@ def find_vtable(img, spans, td_rva, base):
     return next(iter(match)), None
 
 
-def check_wrapper(img, func_rva, funchash: str, pdata, fencepost=None) -> bool:
-    if func_rva not in pdata:
-        return False
+def pdata_extents(img, entries):
+    """Map each primary pdata entry to the end of its chained fragment group."""
+    buf = img.buf
+    try:
+        e = struct.unpack_from("<I", buf, 0x3C)[0]
+        if buf[e:e + 4] != b"PE\x00\x00":
+            return {}
+        dd = e + 24 + 112
+        exc_rva, exc_sz = struct.unpack_from("<II", buf, dd + 8 * 3)
+    except (struct.error, IndexError):
+        return {}
+    off = img.rva2off(exc_rva)
+    if off is None:
+        return {}
+    ranges = {}
+    for i in range(exc_sz // 12):
+        begin, end, unwind = struct.unpack_from("<III", buf, off + i * 12)
+        if begin:
+            ranges[begin] = (end, unwind)
+    out = {}
+    for i, start in enumerate(entries):
+        if start not in ranges:
+            continue
+        end, _unwind = ranges[start]
+        j = i
+        while j + 1 < len(entries):
+            nxt = entries[j + 1]
+            nxt_range = ranges.get(nxt)
+            if nxt != end or nxt_range is None:
+                break
+            nxt_end, nxt_unwind = nxt_range
+            uoff = img.rva2off(nxt_unwind)
+            if uoff is None or uoff >= len(buf):
+                break
+            header = buf[uoff]
+            version = header & 7
+            flags = (header >> 3) & 0x1F
+            if version != 1 or not (flags & 4):  # UNW_FLAG_CHAININFO
+                break
+            end = nxt_end
+            j += 1
+        out[start] = end
+    return out
+
+
+def extract_wire_constants(img, func_rva, end_rva):
+    """Recover (funcHash, fencepost) from a wrapper's append-helper writes.
+
+    Both constants are stored with `mov dword ptr [mem], imm32` and passed to
+    the same out-of-line 4-byte append helper shortly afterwards. Restricting
+    the scan to the wrapper's logical extent keeps adjacent functions out.
+    """
+    if end_rva is None or end_rva <= func_rva:
+        return None, "empty wrapper extent"
     o = img.rva2off(func_rva)
     if o is None:
-        return False
-    next_func = min((p for p in pdata if p > func_rva), default=func_rva + HASH_WINDOW)
-    code = bytes(img.buf[o:o + min(HASH_WINDOW, next_func - func_rva)])
-    return (bytes.fromhex(funchash)[::-1] in code and
-            (fencepost is None or bytes.fromhex(fencepost)[::-1] in code))
+        return None, "wrapper RVA not mapped"
+    code = bytes(img.buf[o:o + min(HASH_WINDOW, end_rva - func_rva)])
+    groups = {}
+    for i in range(len(code) - 6):
+        if code[i] != 0xC7:
+            continue
+        modrm = code[i + 1]
+        if modrm == 0x45:
+            length, imm_off = 7, i + 3
+        elif modrm == 0x44 and i + 2 < len(code) and code[i + 2] == 0x24:
+            length, imm_off = 8, i + 4
+        elif modrm == 0x85:
+            length, imm_off = 11, i + 6
+        elif modrm == 0x84 and i + 2 < len(code) and code[i + 2] == 0x24:
+            length, imm_off = 11, i + 7
+        else:
+            continue
+        if i + length > len(code):
+            continue
+        imm = struct.unpack_from("<I", code, imm_off)[0]
+        if imm == 0:
+            continue
+        for j in range(i + length, min(i + length + 40, len(code) - 4)):
+            if code[j] in (0xC3, 0xCC):
+                break
+            if code[j] == 0xE8:
+                target = func_rva + j + 5 + struct.unpack_from("<i", code, j + 1)[0]
+                groups.setdefault(target, []).append(imm)
+                break
+    pairs = [values for values in groups.values()
+             if len(values) == 2 and values[0] != values[1]]
+    if len(pairs) != 1:
+        return None, f"{len(pairs)} append-helper constant pairs"
+    funchash, fencepost = pairs[0]
+    return (f"{funchash:08X}", f"{fencepost:08X}"), None
 
 
-def resolve_iface(spec, img, spans, base, pdata):
+def resolve_iface(spec, img, spans, base, pdata, extents=None):
     td = find_td(img, spans, spec["td"])
     if td is None:
         return None, None, f'no TD {spec["td"]!r}'
@@ -200,14 +281,22 @@ def resolve_iface(spec, img, spans, base, pdata):
     if err is not None:
         return None, None, err
     methods = {}
-    for name, idx, funchash, fence, _argc in spec["methods"]:
+    for name, idx, _argc in spec["methods"]:
         f = _u64(img, vt + idx * 8)
         if f is None:
             return None, None, f"slot {idx} unreadable"
         f -= base
-        if not check_wrapper(img, f, funchash, pdata, fence):
-            return None, None, f"{name}: wrapper {f:#x} fails hash check"
-        methods[name] = f
+        if f not in pdata:
+            return None, None, f"{name}: wrapper {f:#x} is not a pdata entry"
+        end = extents.get(f) if extents is not None else None
+        if end is None:
+            pdata_starts = pdata.keys() if isinstance(pdata, dict) else pdata
+            end = min((p for p in pdata_starts if p > f),
+                      default=f + HASH_WINDOW)
+        constants, err = extract_wire_constants(img, f, end)
+        if err is not None:
+            return None, None, f"{name}: wrapper {f:#x} {err}"
+        methods[name] = (f, constants[0], constants[1])
     return vt, methods, None
 
 
@@ -217,11 +306,12 @@ def render_toml(resolved) -> str:
         parts.append("\n".join(
             [f"[{iface}]", f'interface_id = {spec["id"]}',
              f'vtable_rva = "0x{vt:X}"']))
-        for name, idx, funchash, fence, argc in spec["methods"]:
+        for name, idx, argc in spec["methods"]:
+            wrapper, funchash, fence = methods[name]
             parts.append("\n".join(
                 [f"[{iface}.{name}]", f"method_index = {idx}",
                  f'funcHash = "0x{funchash.upper()}"',
-                 f'wrapper_rva = "0x{methods[name]:X}"',
+                 f'wrapper_rva = "0x{wrapper:X}"',
                  f'fencepost = "0x{fence.upper()}"', f"argc = {argc}"]))
     head = "# MACHINE-GENERATED by tools/resolve_ipc.py - do not hand-edit"
     return head + "\n" + "\n\n".join(parts) + "\n"
@@ -237,16 +327,17 @@ def cmd_resolve(args):
     base = image_base(img.buf)
     entries = sorted(img.pdata_entries())
     pdata = set(entries)
+    extents = pdata_extents(img, entries)
     resolved, failed = [], []
     for iface, spec in profiles_for_sha(hashlib.sha256(img.buf).hexdigest()).items():
-        vt, methods, err = resolve_iface(spec, img, spans, base, pdata)
+        vt, methods, err = resolve_iface(spec, img, spans, base, pdata, extents)
         if err is not None:
             failed.append((iface, err))
             print(f"FAIL {iface}: {err}")
         else:
             resolved.append((iface, spec, vt, methods))
             print(f"{iface}: vtable=0x{vt:X} " +
-                  " ".join(f"{m}=0x{w:X}" for m, w in methods.items()))
+                  " ".join(f"{m}=0x{info[0]:X}" for m, info in methods.items()))
     if args.verify:
         truth = tomllib.load(open(args.verify, "rb"))
         for iface, spec, vt, methods in resolved:
@@ -254,10 +345,10 @@ def cmd_resolve(args):
             mark = "OK" if t.get("vtable_rva") == f"0x{vt:X}" else \
                 f'MISMATCH truth={t.get("vtable_rva")}'
             print(f"{mark} {iface}.vtable_rva")
-            for name, idx, funchash, _fence, _argc in spec["methods"]:
+            for name, idx, _argc in spec["methods"]:
                 tm = truth.get(iface, {}).get(name, {})
                 mark = "OK" if tm.get("wrapper_rva") == \
-                    f'0x{methods[name]:X}' else \
+                    f'0x{methods[name][0]:X}' else \
                     f'MISMATCH truth={tm.get("wrapper_rva")}'
                 print(f"{mark} {iface}.{name}.wrapper_rva")
     if args.out_dir and not failed:

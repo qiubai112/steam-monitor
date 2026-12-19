@@ -20,11 +20,18 @@ Blocked-run triage notes:
 - `steamclient` anchor collisions: candidates can be pinned by prologue
   bytes via `PROLOGUE_PINS` in `tools/resolve_patterns.py` (worked example:
   the 1792192922 beta twins for `CUtlBufferEnsureCapacity`).
-- IPC funcHash/fencepost re-rolls: when a wrapper fails its hash check,
-  extract the new constants from the wrapper's outgoing-buffer writes —
-  each `mov dword ptr [..], imm32` followed by the 4-byte append helper
-  (`call <helper>`); first immediate is funcHash, second is fencepost.
-  Update `IPC_IFACES` in `tools/resolve_ipc.py` and re-run.
+- IPC funcHash/fencepost re-rolls are handled automatically. The resolver
+  extends each wrapper across contiguous chained-unwind prologue fragments,
+  finds the two `mov dword ptr [..], imm32` writes followed by calls to the
+  same 4-byte append helper, and emits the first as funcHash and the second
+  as fencepost. `IPC_IFACES` pins only method indices/argc; an unrecognized
+  wrapper shape still fails loudly.
+- `GetPipeClient` is a hot interior helper, not a normal function entry. It is
+  located by a masked instruction sequence (member displacements vary) plus
+  its direct-call count; the old 0x150-byte/+0xA0 layout remains as a legacy
+  fallback. Pattern emission also normalizes chained-unwind prologue fragments
+  back to the primary function entry, so hooks such as
+  `CSteamUIAppControllerRunFrame` do not land mid-prologue.
 
 No TOMLs are shipped or fetched — every hook derives from the DLLs alone.
 `tools/migrate_patterns.py` is a seed-era analysis aid, not in the pipeline.
