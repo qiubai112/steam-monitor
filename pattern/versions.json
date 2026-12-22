@@ -163,5 +163,10 @@
     "channel": "beta",
     "steamclient64.dll": "2c61298adc6d354c115070299018001e925fe9d73a73f362a73604adcb0e9076",
     "SteamUI.dll": "dd910399a5efa903cd4230ec1a674c07056fa20e2e3287e7fc13ec60c3c2d182"
+  },
+  "1797911173": {
+    "channel": "beta",
+    "steamclient64.dll": "86733271337f4da121be79dbf1112373ffe1dc96484e4f5d8882f4bdafe0a8b1",
+    "SteamUI.dll": "8f56c8bc2de00ebc5768a3eedc3220a762f80a492d27a485f58e1379fb3c9145"
   }
 }
